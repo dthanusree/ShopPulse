@@ -1,179 +1,326 @@
 
-import streamlit as st
-import pandas as pd
-import plotly.express as px
 from pathlib import Path
 
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
+
 st.set_page_config(
-    page_title="ShopPulse Dashboard",
-    page_icon="📊",
+    page_title="ShopPulse | E-Commerce Intelligence",
+    page_icon="🛍️",
     layout="wide"
 )
 
 BASE = Path(__file__).parent
-DATA = BASE / "data"
+
+st.title("ShopPulse")
+st.caption("E-Commerce Sales & Customer Intelligence Dashboard")
+
+# --------------------------------------------------
+# LOAD DATA
+# --------------------------------------------------
 
 @st.cache_data
 def load_data():
-    master = pd.read_csv(BASE / "ShopPulse_Master.csv")
-    items = pd.read_csv(DATA / "olist_order_items_dataset.csv")
-    products = pd.read_csv(DATA / "olist_products_dataset.csv")
-    translations = pd.read_csv(DATA / "product_category_name_translation.csv")
+    master_path = BASE / "ShopPulse_Master.csv"
+    category_path = BASE / "category_summary.csv"
 
-    master["order_purchase_timestamp"] = pd.to_datetime(
-        master["order_purchase_timestamp"], errors="coerce"
-    )
+    if not master_path.exists():
+        raise FileNotFoundError("ShopPulse_Master.csv is missing.")
+    if not category_path.exists():
+        raise FileNotFoundError("category_summary.csv is missing.")
 
-    category = items.merge(
-        products[["product_id", "product_category_name"]],
-        on="product_id", how="left"
-    ).merge(translations, on="product_category_name", how="left")
+    master = pd.read_csv(master_path)
+    category = pd.read_csv(category_path)
+
+    master.columns = master.columns.str.strip()
+    category.columns = category.columns.str.strip()
+
+    if "order_purchase_timestamp" in master.columns:
+        master["order_purchase_timestamp"] = pd.to_datetime(
+            master["order_purchase_timestamp"], errors="coerce"
+        )
+
+    if "price" in master.columns:
+        master["price"] = pd.to_numeric(master["price"], errors="coerce")
+
+    if "review_score" in master.columns:
+        master["review_score"] = pd.to_numeric(
+            master["review_score"], errors="coerce"
+        )
 
     return master, category
 
-master, category = load_data()
 
-st.title("ShopPulse")
-st.subheader("E-Commerce Sales & Customer Intelligence Dashboard")
-st.caption("Brazilian E-Commerce Dataset | Olist | 2016–2018")
+try:
+    df, category = load_data()
+except Exception as error:
+    st.error(f"Unable to load dashboard data: {error}")
+    st.stop()
 
-# Sidebar filters
-st.sidebar.header("Dashboard Filters")
+# --------------------------------------------------
+# DATE FILTER
+# --------------------------------------------------
 
-min_date = master["order_purchase_timestamp"].min().date()
-max_date = master["order_purchase_timestamp"].max().date()
+if "order_purchase_timestamp" in df.columns:
+    valid_dates = df["order_purchase_timestamp"].dropna()
 
-date_range = st.sidebar.date_input(
-    "Select order date range",
-    value=(min_date, max_date),
-    min_value=min_date,
-    max_value=max_date
+    if not valid_dates.empty:
+        min_date = valid_dates.min().date()
+        max_date = valid_dates.max().date()
+
+        selected_dates = st.sidebar.date_input(
+            "Select Date Range",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date
+        )
+
+        if isinstance(selected_dates, tuple) and len(selected_dates) == 2:
+            start_date, end_date = selected_dates
+            filtered = df[
+                df["order_purchase_timestamp"].dt.date.between(
+                    start_date, end_date
+                )
+            ].copy()
+        else:
+            filtered = df.copy()
+    else:
+        filtered = df.copy()
+else:
+    filtered = df.copy()
+
+st.sidebar.success("ShopPulse Dashboard")
+
+# --------------------------------------------------
+# KEY PERFORMANCE INDICATORS
+# --------------------------------------------------
+
+revenue = (
+    filtered["price"].sum()
+    if "price" in filtered.columns else 0
 )
 
-df = master.copy()
+orders = (
+    filtered["order_id"].nunique()
+    if "order_id" in filtered.columns else len(filtered)
+)
 
-if isinstance(date_range, tuple) and len(date_range) == 2:
-    start, end = date_range
-    df = df[
-        (df["order_purchase_timestamp"].dt.date >= start) &
-        (df["order_purchase_timestamp"].dt.date <= end)
-    ]
+customers = (
+    filtered["customer_unique_id"].nunique()
+    if "customer_unique_id" in filtered.columns else 0
+)
 
-# KPIs
-total_revenue = df["total_sales"].sum()
-total_orders = df["order_id"].nunique()
-avg_order = total_revenue / total_orders if total_orders else 0
-customers = df["customer_unique_id"].nunique()
+aov = revenue / orders if orders else 0
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total Revenue", f"R$ {total_revenue:,.0f}")
-c2.metric("Total Orders", f"{total_orders:,}")
-c3.metric("Average Order Value", f"R$ {avg_order:,.2f}")
-c4.metric("Unique Customers", f"{customers:,}")
+col1, col2, col3, col4 = st.columns(4)
+
+col1.metric("Total Revenue", f"R$ {revenue:,.2f}")
+col2.metric("Total Orders", f"{orders:,}")
+col3.metric("Average Order Value", f"R$ {aov:,.2f}")
+col4.metric("Unique Customers", f"{customers:,}")
 
 st.divider()
 
-# Monthly revenue
+# --------------------------------------------------
+# MONTHLY REVENUE TREND
+# --------------------------------------------------
+
 st.subheader("Monthly Revenue Trend")
 
-monthly = (
-    df.dropna(subset=["order_purchase_timestamp"])
-    .set_index("order_purchase_timestamp")
-    .resample("ME")["total_sales"]
-    .sum()
-    .reset_index()
-)
+if (
+    "order_purchase_timestamp" in filtered.columns
+    and "price" in filtered.columns
+):
+    monthly = filtered.dropna(
+        subset=["order_purchase_timestamp"]
+    ).copy()
 
-fig = px.line(
-    monthly,
-    x="order_purchase_timestamp",
-    y="total_sales",
-    markers=True,
-    title="Revenue by Month",
-    labels={
-        "order_purchase_timestamp": "Month",
-        "total_sales": "Revenue (R$)"
-    }
-)
-st.plotly_chart(fig, use_container_width=True)
+    monthly["Month"] = (
+        monthly["order_purchase_timestamp"].dt.to_period("M").astype(str)
+    )
 
-# Product categories
-st.subheader("Top 10 Product Categories")
+    monthly_sales = (
+        monthly.groupby("Month", as_index=False)["price"]
+        .sum()
+        .rename(columns={"price": "Revenue"})
+    )
 
-top_categories = (
-    category.groupby("product_category_name_english")["price"]
-    .sum()
-    .nlargest(10)
-    .reset_index()
-)
+    if not monthly_sales.empty:
+        fig = px.line(
+            monthly_sales,
+            x="Month",
+            y="Revenue",
+            markers=True,
+            title="Revenue Over Time"
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("No monthly sales data available.")
+else:
+    st.info("Date or price column is unavailable.")
 
-fig2 = px.bar(
-    top_categories.sort_values("price"),
-    x="price",
-    y="product_category_name_english",
-    orientation="h",
-    title="Top Categories by Revenue",
-    labels={
-        "price": "Revenue (R$)",
-        "product_category_name_english": "Category"
-    }
-)
-st.plotly_chart(fig2, use_container_width=True)
+# --------------------------------------------------
+# PRODUCT CATEGORY ANALYSIS
+# --------------------------------------------------
 
-# Customer and delivery insights
+st.subheader("Top Product Categories")
+
+category_name = "product_category_name_english"
+
+if category_name in category.columns and "price" in category.columns:
+    top_categories = (
+        category.groupby(category_name, as_index=False)["price"]
+        .sum()
+        .sort_values("price", ascending=False)
+        .head(10)
+    )
+
+    fig = px.bar(
+        top_categories.sort_values("price"),
+        x="price",
+        y=category_name,
+        orientation="h",
+        title="Top 10 Product Categories by Revenue",
+        labels={
+            "price": "Revenue",
+            category_name: "Product Category"
+        }
+    )
+    st.plotly_chart(fig, use_container_width=True)
+else:
+    st.info("Category summary columns are unavailable.")
+
+st.divider()
+
+# --------------------------------------------------
+# CUSTOMER REVIEWS AND ORDER STATUS
+# --------------------------------------------------
+
 left, right = st.columns(2)
 
 with left:
     st.subheader("Customer Review Scores")
-    reviews = df["review_score"].dropna().value_counts().sort_index()
-    fig3 = px.bar(
-        x=reviews.index,
-        y=reviews.values,
-        labels={"x": "Review Score", "y": "Number of Reviews"}
-    )
-    st.plotly_chart(fig3, use_container_width=True)
+
+    if "review_score" in filtered.columns:
+        reviews = (
+            filtered["review_score"]
+            .dropna()
+            .value_counts()
+            .sort_index()
+            .reset_index()
+        )
+        reviews.columns = ["Review Score", "Count"]
+
+        if not reviews.empty:
+            fig = px.bar(
+                reviews,
+                x="Review Score",
+                y="Count",
+                title="Distribution of Review Scores"
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No review data available.")
+    else:
+        st.info("Review score column is unavailable.")
 
 with right:
     st.subheader("Order Status")
-    status = df["order_status"].value_counts().reset_index()
-    status.columns = ["Order Status", "Orders"]
-    fig4 = px.pie(
-        status,
-        names="Order Status",
-        values="Orders",
-        hole=0.4
-    )
-    st.plotly_chart(fig4, use_container_width=True)
 
-# Delivery performance
+    if "order_status" in filtered.columns:
+        status = (
+            filtered["order_status"]
+            .value_counts()
+            .reset_index()
+        )
+        status.columns = ["Order Status", "Count"]
+
+        fig = px.pie(
+            status,
+            names="Order Status",
+            values="Count",
+            title="Order Status Distribution",
+            hole=0.4
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("Order status column is unavailable.")
+
+# --------------------------------------------------
+# DELIVERY PERFORMANCE
+# --------------------------------------------------
+
 st.subheader("Delivery Performance")
 
-delivered = df[df["delivery_days"].notna()]
-avg_delivery = delivered["delivery_days"].mean()
-late_orders = (delivered["delivery_delay_days"] > 0).sum()
-
-d1, d2, d3 = st.columns(3)
-d1.metric("Average Delivery Time", f"{avg_delivery:.1f} days" if pd.notna(avg_delivery) else "N/A")
-d2.metric("Late Deliveries", f"{late_orders:,}")
-d3.metric(
-    "Late Delivery Rate",
-    f"{late_orders / len(delivered) * 100:.1f}%" if len(delivered) else "N/A"
+delivery_column = next(
+    (
+        column for column in [
+            "delivery_days",
+            "delivery_time",
+            "delivery_duration"
+        ]
+        if column in filtered.columns
+    ),
+    None
 )
+
+if delivery_column:
+    delivery_values = pd.to_numeric(
+        filtered[delivery_column], errors="coerce"
+    ).dropna()
+
+    if not delivery_values.empty:
+        avg_delivery = delivery_values.mean()
+        st.metric("Average Delivery Time", f"{avg_delivery:.1f} days")
+
+        fig = px.histogram(
+            delivery_values,
+            title="Delivery Time Distribution",
+            labels={"value": "Delivery Time (Days)"}
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info("No valid delivery values available.")
+else:
+    st.info("Delivery time data is not available in the master dataset.")
+
+# --------------------------------------------------
+# BUSINESS INSIGHTS
+# --------------------------------------------------
 
 st.divider()
-
 st.subheader("Business Insights")
 
-st.write(
-    f"- The business generated **R$ {total_revenue:,.2f}** in item sales "
-    f"across **{total_orders:,} orders** in the selected period."
-)
-st.write(
-    f"- The average order value was **R$ {avg_order:,.2f}**."
-)
-st.write(
-    f"- The dataset contains **{customers:,} unique customers** "
-    "in the selected period."
-)
+insights = []
 
-st.caption("ShopPulse | Developed using Python, Pandas, Streamlit and Plotly")
+if revenue > 0:
+    insights.append(f"Total revenue for the selected period is R$ {revenue:,.2f}.")
+
+if orders > 0:
+    insights.append(f"The dashboard includes {orders:,} orders.")
+
+if customers > 0:
+    insights.append(f"There are {customers:,} unique customers.")
+
+if "review_score" in filtered.columns:
+    average_review = filtered["review_score"].mean()
+    if pd.notna(average_review):
+        insights.append(f"Average customer review score is {average_review:.2f} out of 5.")
+
+if insights:
+    for insight in insights:
+        st.write(f"- {insight}")
+else:
+    st.info("No insights available for the selected filters.")
+
+# --------------------------------------------------
+# FOOTER
+# --------------------------------------------------
+
+st.divider()
+st.caption("ShopPulse | E-Commerce Sales & Customer Intelligence")
